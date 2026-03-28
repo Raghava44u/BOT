@@ -1,0 +1,818 @@
+You are a senior quantitative trading engineer, machine learning architect, and full-stack developer.
+
+Your task is to design and implement a complete, production-grade AI trading system.
+
+---
+
+# 🛠 TECH STACK
+
+* Frontend: HTML, CSS, Vanilla JavaScript (Professional Dashboard)
+* Backend: Node.js (Express) using **In-Memory State + Local JSON Persistence**
+* ML: Python Microservice (FastAPI or Flask)
+* No external database (use JSON files + in-memory state)
+
+---
+
+# 🎯 OBJECTIVE
+
+Build a robust AI trading system that:
+
+* Uses 1.5 years of historical data (up to yesterday)
+* Avoids look-ahead bias (T → T+1 execution)
+* Minimizes losses through strict filtering
+* **Executes 20+ trades per day** across multiple liquid assets using intraday timeframes (5m, 15m)
+* Uses probability + risk-adjusted logic (NOT blind accuracy)
+* Aims for high-probability setups (do NOT assume guaranteed 70% win rate)
+* Targets 80% win rate through diversified high-frequency scanning across 50+ liquid tickers
+* Protects capital above all else — small position sizes (0.25% risk per trade) to allow 20+ trades safely
+* Trades BOTH long and short to double opportunity count
+
+---
+
+# ⚠️ CRITICAL LIMITATIONS TO HANDLE
+
+The system must explicitly detect and mitigate:
+
+* Spread, slippage, latency
+* Overfitting & data leakage
+* Regime change (non-stationary market)
+* Overtrading
+* Fees & hidden costs
+* Position sizing errors
+* Correlated trades
+* Fake breakouts
+* Data quality issues
+* Execution failures
+* API / network failure
+* Model drift
+* Emotional/manual override
+* Survivorship bias in historical data
+* Tail risk / black swan events
+* Liquidity traps (volume dries up after entry)
+* Weekend / holiday gap risk
+
+---
+
+# 🧱 SYSTEM ARCHITECTURE
+
+---
+
+## 1. DATA INGESTION & INTEGRITY LAYER (yfinance Auto-Download)
+
+### Data Source: yfinance (Yahoo Finance Python library)
+
+* **Tickers**: Configurable list in config.json — **50+ liquid tickers** for high-frequency scanning:
+  * **US Large-Cap (20)**: AAPL, MSFT, GOOGL, AMZN, TSLA, NVDA, META, JPM, V, JNJ, WMT, PG, UNH, HD, MA, DIS, NFLX, PYPL, CRM, AMD
+  * **ETFs (10)**: SPY, QQQ, IWM, DIA, XLF, XLE, XLK, GLD, SLV, TLT
+  * **Crypto (6)**: BTC-USD, ETH-USD, SOL-USD, BNB-USD, XRP-USD, ADA-USD
+  * **High-Volatility Movers (10+)**: Auto-detected from previous day's top movers (volume surge > 3x avg)
+  * **Minimum liquidity**: Only trade tickers with avg daily volume > $10M notional
+  * **Market cap floor**: > $5B (avoid illiquid small-caps)
+* **Date Range**: Automatically calculated:
+  * Start date = 2 years ago from today (provides 1.5 years for training + 6 months buffer for warmup + validation)
+  * End date = yesterday (T-1) — NEVER include today's incomplete candle
+* **Intervals**: Multiple timeframes for intraday trading:
+  * **5m candles** — primary signal timeframe (≥20 trades/day)
+  * **15m candles** — confirmation timeframe
+  * **1H candles** — trend direction filter
+  * **1D candles** — macro trend + regime detection
+* **Auto-Download Behavior**:
+  * On system startup → automatically check if data exists and is fresh
+  * If data is missing or stale (older than 1 day) → auto-download from yfinance
+  * One-click "📥 Download Data" button on the dashboard → triggers fresh download for all tickers
+  * Progress bar shown on dashboard during download
+  * Downloaded data saved to `ml-service/data/cache/` as CSV files (one per ticker per interval)
+  * Cached data is reused if less than 24 hours old (skip redundant downloads)
+  * **Parallel download**: fetch multiple tickers concurrently (batch of 10)
+
+### Data Processing:
+
+* Fetch OHLCV + Adjusted Close from yfinance
+* Ensure point-in-time correctness (no future leakage)
+* Handle missing/corrupt data (forward-fill gaps ≤ 3 days, flag larger gaps)
+* Normalize timestamps to UTC
+* Data staleness detection — reject stale or delayed feeds
+* Validate data against multiple sources when possible
+* Warm-up period: discard first N candles needed for longest indicator (e.g., EMA 200)
+* Log download status: success/failure per ticker with row counts
+
+---
+
+## 2. STATIONARITY TRANSFORMATION
+
+* Convert prices → log returns / % change
+* Normalize features (z-score with rolling window to avoid look-ahead)
+* Handle non-stationary behavior
+* Apply Augmented Dickey-Fuller test to verify stationarity of features
+
+---
+
+## 3. FEATURE ENGINEERING
+
+Generate:
+
+### Technical:
+
+* EMA (9, 20, 50, 200)
+* RSI (14)
+* MACD (12, 26, 9)
+* ATR (14) (volatility)
+* Bollinger Bands (20, 2)
+* Volume spikes (relative to 20-period average)
+* Stochastic RSI
+* VWAP (Volume Weighted Average Price)
+
+### Market Structure:
+
+* Higher highs / lower lows
+* Support/resistance (pivot points)
+* Breakout detection with volume confirmation
+* Trend strength (ADX)
+
+### Cross-Asset Leading Signals (ADDED):
+
+* **Bond yields** (TLT, ^TNX) → rising yields = bearish tech, bullish financials
+* **USD strength** (DXY) → strong dollar = bearish commodities/emerging markets
+* **VIX term structure** → contango = calm, backwardation = fear
+* **Sector rotation signals** → money flowing from defensive to cyclical = risk-on
+* **Crypto correlation to risk assets** → when BTC follows NASDAQ = correlated regime
+* Use as FEATURES in the model, not standalone signals
+
+### Multi-Timeframe Analysis (ADDED):
+
+* Confirm signals across multiple timeframes: **5m → 15m → 1H → 1D**
+* Higher timeframe trend alignment filter
+* For intraday (5m signals): require 15m AND 1H agreement on direction
+* For swing (1H signals): require 1D agreement
+
+### Execution Features:
+
+* Spread % (bid-ask)
+* Order book imbalance
+* Estimated slippage based on historical volatility
+
+### Sentiment:
+
+* News sentiment score (NLP-based)
+* Macro sentiment index (fear & greed)
+* Social media sentiment (optional)
+
+### Correlation Features (ADDED):
+
+* Cross-asset correlation matrix (e.g., BTC vs ETH, SPY vs QQQ)
+* Reject trades on highly correlated assets to avoid concentration risk
+* Dynamic correlation using rolling window (30-day)
+
+---
+
+## 4. REGIME DETECTION ENGINE
+
+Detect market condition:
+
+* Trending → ADX > 25 → enable momentum strategies
+* Sideways / Range → ADX < 20 → reduce trades or use mean-reversion
+* High volatility → ATR spike → reduce position size or skip entirely
+* Crash / Panic → VIX equivalent spike → halt all trading
+
+### Regime-Specific Model Selection (ADDED):
+
+* Train separate models for trending vs mean-reverting regimes
+* Switch models dynamically based on detected regime
+
+---
+
+## 5. MODEL TRAINING & VALIDATION
+
+* Use Ensemble: LightGBM + XGBoost + RandomForest (majority vote or averaged probability)
+
+### Target Definition (CRITICAL):
+
+Label = 1 if price hits take-profit BEFORE stop-loss (within N candles time horizon)
+Label = 0 otherwise
+Time-limit label: if neither TP nor SL hit within N candles → Label = 0 (avoid stale trades)
+
+### Validation:
+
+* Time-based train/test split (NO random split)
+* Walk-forward validation (expanding or sliding window)
+* Purged cross-validation (gap between train and test to prevent leakage)
+* Prevent leakage — no future features, no overlapping windows
+
+### Output:
+
+* Calibrated probability score (0–1) using Platt scaling or isotonic regression
+* Confidence score = agreement across ensemble members
+
+### Ensemble Confidence Calibration (ADDED):
+
+* Track calibration curve — predicted probability vs actual win rate
+* Re-calibrate monthly
+* Only trade when calibrated probability ≥ 0.75 (targeting 80% win rate)
+
+---
+
+## 6. BACKTESTING & MONTE CARLO
+
+Simulate:
+
+* Entry/exit with T+1 execution (realistic delay)
+* Fees + spread + slippage
+* Latency (1 candle delay minimum)
+
+Include:
+
+* Win rate
+* Sharpe ratio (annualized)
+* Sortino ratio
+* Max drawdown (peak-to-trough)
+* Profit factor
+* Calmar ratio
+* Average win / average loss ratio
+* Expectancy per trade
+
+Monte Carlo:
+
+* Randomize slippage/fees (±50% of base estimate)
+* Randomize trade order (path dependency test)
+* 1000+ simulations
+* Report 5th percentile worst-case scenario
+
+### Out-of-Sample Validation (ADDED):
+
+* Hold out final 3 months of data as unseen test set
+* Never touch this data during training or hyperparameter tuning
+
+---
+
+## 7. SCORING ENGINE
+
+Score =
+  (Momentum * 0.30) +
+  (Volume * 0.10) +
+  (Sentiment * 0.15) +
+  (Macro * 0.10) +
+  (Execution Quality * 0.10) +
+  (Multi-Timeframe Alignment * 0.15) +
+  (Model Confidence * 0.10)
+
+Only select top **20 trades per day** (after filtering 200+ raw signals).
+Minimum score threshold: 0.70 (skip anything below).
+**Rank opportunities by: score × (available slot capacity)** — if 7/8 slots full, raise threshold to 0.80.
+
+---
+
+## 8. EXECUTION ENGINE (CRITICAL)
+
+### Entry:
+
+* Market order ONLY if strong momentum + low spread (< 0.05%)
+* Else use limit order near bid/ask midpoint
+* Time-of-day filter: avoid first 15 min and last 15 min of session (high volatility noise)
+* **Volatility squeeze entry**: prefer entries when Bollinger Bands are narrowing (low vol → breakout imminent)
+
+### Exit (Multi-Tier Profit-Taking — ADDED):
+
+* **Tier 1**: Close 50% of position at 1R profit (lock in breakeven on remainder)
+* **Tier 2**: Move stop to breakeven on remaining 50%, let it run toward 2R–3R
+* **Tier 3**: Trailing stop at 1.5× ATR on the remaining position
+* **Hard stop-loss** — NEVER move stop-loss further away
+* Time-based exit: close position if neither TP nor SL hit within N candles
+* **End-of-day exit**: flatten intraday positions 15 min before market close
+
+### Filters:
+
+* spread < threshold (e.g., < 0.1%)
+* slippage risk acceptable
+* sufficient liquidity (volume > 2x average)
+* No entry during major news events (economic calendar filter)
+
+Handle:
+
+* partial fills → adjust position size
+* failed orders → retry with exponential backoff, max 3 attempts
+* Order timeout → cancel and skip
+
+---
+
+## 9. POSITION SIZING ENGINE
+
+* **Risk per trade = 0.25% capital** (allows 20+ trades/day with max 5% total daily risk)
+* Position size = (capital × 0.25%) / stop-loss distance
+* Adjust using ATR (volatility-based sizing) — lower size in high volatility
+* Kelly Criterion (fractional, use quarter-Kelly for high-frequency safety)
+* **Portfolio-level position limit: max 8 concurrent positions** (to support 20+/day throughput)
+* **Aggregate risk cap: total open risk ≤ 2% of capital at any given time**
+
+### Portfolio-Level Hedging (ADDED):
+
+* If 2+ positions are highly correlated (r > 0.7), treat as ONE position for risk purposes
+* Net exposure limit: never be more than 5% of capital exposed in one direction
+* **Sector exposure limit**: max 3 concurrent trades in the same sector
+
+---
+
+## 10. RISK & CAPITAL PROTECTION
+
+* **Stop loss = 0.25% of capital per trade** (tight stops for intraday)
+* **Take profit = 0.5–0.75%** (minimum 2:1 reward-to-risk maintained)
+* **Max trades/day = 30** (target 20, hard cap 30 to prevent overtrading)
+* **Max daily loss = 3%** → halt trading for the day
+* Max weekly loss = 5% → halt trading for the week (ADDED)
+* Max drawdown = 10% → halt ALL trading, require manual restart
+* **Consecutive loss limit = 5** → pause for 30 minutes (cool-down period)
+
+### Circuit Breaker:
+
+* Stop trading if any limits exceeded
+* Alert via dashboard + log
+* **Graduated response**: 3 consecutive losses → reduce size 50%, 5 → pause 30 min, 7 → halt day
+
+### Equity Curve Trading (ADDED):
+
+* Track equity curve moving average (50-trade window, adjusted for high-frequency)
+* If equity curve drops below its moving average → reduce position size by 50%
+* If equity curve drops below 2× standard deviation → halt trading
+
+---
+
+## 11. COST-AWARE FILTER
+
+Reject trades where:
+
+Expected move < 2 × (fees + spread + slippage)
+
+The 2× multiplier ensures trades have enough edge AFTER costs.
+
+---
+
+## 12. LIVE DECISION ENGINE
+
+Trade ONLY if ALL conditions are met:
+
+* ✅ Macro sentiment favorable (not in panic / crisis)
+* ✅ Model calibrated probability ≥ 0.75
+* ✅ Ensemble confidence high (≥ 2 out of 3 models agree)
+* ✅ Regime suitable (trending for momentum, ranging for mean-reversion)
+* ✅ Spread low (< threshold)
+* ✅ Correlation acceptable (not concentrated)
+* ✅ Multi-timeframe alignment confirmed
+* ✅ Cost-aware filter passed
+* ✅ Daily/weekly loss limits not exceeded
+* ✅ Equity curve is healthy
+
+If ANY condition fails → SKIP with logged reason.
+
+---
+
+## 13. MODEL DRIFT DETECTION
+
+* Monitor live vs backtest performance using rolling 30-trade window
+* Metrics to track:
+  * Win rate drift (expected vs actual)
+  * Calibration drift (predicted probability vs actual outcomes)
+  * Feature importance drift
+* If degradation detected:
+  * Level 1: Alert on dashboard
+  * Level 2: Reduce position size by 50%
+  * Level 3: Disable trading, trigger retraining pipeline
+
+### Automatic Retraining Pipeline (ADDED):
+
+* Retrain every 2 weeks with latest data
+* Validate new model against hold-out set
+* Only deploy if new model outperforms current model on key metrics
+
+---
+
+## 14. STATE & LOGGING (NO DB)
+
+* state.json → positions, balance, open orders, equity curve
+* trades.json → full trade history with entry/exit reasons
+* system.log → decisions (TRADE / SKIP + exact reason for each filter)
+* performance.json → rolling metrics (win rate, Sharpe, drawdown)
+* On startup:
+  * Load state from JSON files
+  * Sync with exchange (state reconciliation)
+  * Validate data integrity (checksum)
+
+---
+
+## 15. ANTI-OVERFIT SAFEGUARDS (ADDED)
+
+* Limit model complexity (max tree depth, min leaf samples)
+* Feature selection: use only features with positive Shapley values
+* Regularization: L1/L2 on all models
+* Noise injection: add small random noise to features during training
+* Multiple random seeds: train with 5 different seeds, only use if all converge
+
+---
+
+## 16. EMERGENCY PROTOCOLS (ADDED)
+
+* API failure → immediately cancel all open orders, flatten positions
+* Data feed failure → halt trading, alert dashboard
+* Abnormal market move (> 3σ in 1 candle) → halt trading, alert
+* System crash → on restart, reconcile state with exchange before resuming
+* Manual override: admin can force-close all positions via dashboard
+
+---
+
+## 17. ASSET UNIVERSE DEFINITION (ADDED)
+
+* **Exact universe**: 50+ tickers across 4 asset classes (US stocks, ETFs, crypto, high-vol movers)
+* **Sector diversification**: Technology, Healthcare, Finance, Consumer, Energy, Industrials
+* **Market cap filter**: Only trade companies with market cap > $5B
+* **Liquidity minimum**: Average daily dollar volume > $10M
+* **Dynamic scanner**: Each morning, add previous day's top 10 volume surgers (>3x avg) to watch list
+* **Blacklist**: Remove tickers with pending earnings (within 2 days), splits, or halts
+
+---
+
+## 18. SESSION & TIMEZONE HANDLING (ADDED)
+
+* **US Stocks**: Trade only during market hours: 9:30 AM – 4:00 PM ET
+  * Skip first 15 min (opening volatility) and last 15 min (closing noise)
+  * Prime trading window: 9:45 AM – 11:30 AM ET + 1:00 PM – 3:45 PM ET
+* **Crypto**: 24/7 — but apply time-based weighting:
+  * Higher confidence required during low-volume hours (midnight–6 AM UTC)
+  * Best windows: US + EU market overlap (1 PM – 5 PM UTC)
+* **All timestamps stored in UTC internally**, converted to local TZ for display only
+* **Weekend handling**: no new positions Friday after 3 PM ET (avoid gap risk)
+* **Holiday calendar**: auto-detect US market holidays, skip those days
+
+---
+
+## 19. DRAWDOWN RECOVERY PROTOCOL (ADDED)
+
+* When max drawdown (10%) is hit → trading halted. Recovery process:
+  * **Step 1**: System enters PAPER TRADE mode automatically
+  * **Step 2**: Must achieve 15+ paper trades with >75% win rate before resuming
+  * **Step 3**: Resume live trading at 50% normal position size for first 20 trades
+  * **Step 4**: If those 20 trades are >70% win rate → restore full position size
+  * **Step 5**: If those 20 trades are <60% → return to Step 1
+* Dashboard shows current recovery phase + progress bar
+* Admin can override and force-resume (logged as manual override)
+
+---
+
+## 20. SENTIMENT DATA SOURCES (ADDED)
+
+* **News Sentiment**: Use free APIs:
+  * Alpha Vantage News Sentiment API (free tier: 5 calls/min)
+  * Yahoo Finance RSS feeds (free, parsed with NLP)
+  * Fallback: headline keyword scoring (bullish/bearish word dictionary)
+* **Market Sentiment**:
+  * VIX level (fear indicator) — from yfinance: ^VIX
+  * Put/Call ratio — approximated from options volume
+  * CNN Fear & Greed Index (web scrape, cached 1 hour)
+* **Crypto Sentiment**:
+  * Bitcoin Fear & Greed Index (alternative.me free API)
+* **Social Sentiment** (optional):
+  * Reddit post volume + sentiment (pushshift API)
+* **Scoring**: Each sentiment source normalized to 0–1 scale, weighted average
+* **Staleness**: Reject sentiment data older than 4 hours
+
+---
+
+## 21. PORTFOLIO REBALANCING & TRADE QUEUE (ADDED)
+
+* **Trade Queue**: When a position closes (TP/SL hit), immediately scan for next opportunity
+  * Priority queue: highest-scoring opportunities first
+  * Cool-down: wait 1 candle (5 min) after exit before new entry on same ticker
+* **Rebalancing Logic**:
+  * Every 30 minutes: re-score all open positions
+  * If an open position's score drops below 0.40 → close early (even at small loss)
+  * If a new opportunity scores > 0.85 but max positions reached → close weakest position to make room
+* **Slot Management**: 8 position slots, first-out-first-refilled
+* **End-of-Day**: Flatten all intraday positions 15 min before market close
+  * Exception: swing trades (1D timeframe signals) can be held overnight IF score > 0.80
+
+---
+
+## 22. BENCHMARK COMPARISON (ADDED)
+
+* **Primary benchmark**: Buy-and-hold SPY (S&P 500 ETF)
+* **Track daily**: system PnL vs SPY return
+* **Metrics displayed on dashboard**:
+  * Alpha = system return − benchmark return
+  * Beta = correlation with SPY
+  * Information ratio = alpha / tracking error
+  * Max system drawdown vs max SPY drawdown
+* **Weekly report**: was the system worth running vs just holding SPY?
+* **Alert**: If system underperforms SPY for 2+ consecutive weeks → Level 1 model drift alert
+
+---
+
+## 23. MULTI-STRATEGY PORTFOLIO (ADDED — PROFIT MAXIMIZER)
+
+Run 3 parallel strategies to ALWAYS have edge in any market condition:
+
+### Strategy A: Momentum Breakout (active when ADX > 25)
+* Trade breakouts above resistance with volume confirmation
+* Best in trending markets
+* Allocation: 40% of daily trade budget (8 trades/day)
+
+### Strategy B: Mean-Reversion (active when ADX < 20)
+* Trade bounces off Bollinger Band extremes + RSI oversold/overbought
+* Best in ranging markets
+* Allocation: 30% of daily trade budget (6 trades/day)
+
+### Strategy C: Scalp / Micro-Momentum (always active)
+* Ultra-short trades (5m timeframe), tight stops, fast profits
+* Targets 0.3% moves with 0.15% stops (2:1 R:R)
+* Allocation: 30% of daily trade budget (6 trades/day)
+
+**Dynamic allocation**: Shift budget to whichever strategy has highest recent win rate (rolling 20 trades).
+
+---
+
+## 24. PROFIT COMPOUNDING ENGINE (ADDED — PROFIT MAXIMIZER)
+
+* **Daily compounding**: Reinvest profits to increase position sizes
+  * End of each profitable day: new base capital = previous capital + realized profits
+  * Position size recalculated with new capital at start of next day
+* **Compound growth safeguard**:
+  * Cap daily position size increase at +5% (avoid over-leveraging after one good day)
+  * If yesterday was a loss day: do NOT increase size (use previous day's capital)
+* **Milestone reinvestment**:
+  * Every 10% capital growth milestone: withdraw 20% of profits to "safe" account
+  * This creates a profit cushion and psychological safety
+* **Growth tracking**: Dashboard shows compound growth curve vs linear growth
+
+---
+
+## 25. DYNAMIC RISK-REWARD ADJUSTMENT (ADDED — PROFIT MAXIMIZER)
+
+Adjust TP/SL dynamically based on market conditions:
+
+* **High-confidence trades (prob ≥ 0.85)**: Wider TP (3:1 R:R), let winners run
+* **Medium-confidence trades (prob 0.75–0.85)**: Standard TP (2:1 R:R)
+* **Trending regime**: Use trailing stop instead of fixed TP → capture bigger moves
+* **Ranging regime**: Tighter TP (1.5:1 R:R) → take profits quickly
+* **Volatility-indexed stops**: SL distance = 1.5× ATR (adjusts automatically with market)
+* **Never trade below 1.5:1 R:R** — this is the absolute floor
+
+---
+
+## 26. ALPHA DECAY TRACKING (ADDED — PROFIT MAXIMIZER)
+
+Track how quickly each signal's edge disappears:
+
+* **Per-feature alpha halflife**: Measure how fast each feature's predictive power decays
+  * If RSI signals lose edge after 2 weeks → re-train more frequently
+  * If EMA crossovers maintain edge for 3 months → stable → keep
+* **Strategy-level alpha decay**:
+  * Track each strategy's (A/B/C) rolling Sharpe ratio over 100 trades
+  * If Sharpe drops below 0.5 → reduce that strategy's allocation
+  * If Sharpe drops below 0 → disable that strategy, trigger retraining
+* **Market-wide signal saturation**: If too many tickers show the same signal → likely crowded trade → reduce confidence
+
+---
+
+## 27. DAILY PROFIT LOCK MECHANISM (ADDED — PROFIT MAXIMIZER)
+
+Lock in daily gains to prevent giving back profits:
+
+* **Daily target**: Once daily PnL reaches +0.5% → enter "protect mode"
+  * In protect mode: only take trades with score > 0.85 (ultra-high confidence)
+  * Reduce position size by 50%
+* **Daily stretch target**: If PnL reaches +1.0% → STOP trading for the day
+  * Lock in the gain, no reason to risk giving it back
+* **Hot streak bonus**: If 5+ consecutive wins in a day → increase size by 25% for next 3 trades
+  * But cap at original position size (never let hot streak lead to oversizing)
+* **Cold start**: First 3 trades of the day at 75% normal size (warming up)
+
+---
+
+## 28. WIN/LOSS STREAK MANAGEMENT (ADDED — PROFIT MAXIMIZER)
+
+Prevent behavioral biases from destroying edge:
+
+* **After 3 consecutive wins**: Do NOT increase position size (avoid overconfidence)
+* **After 3 consecutive losses**: Reduce size by 50% + require score > 0.82 for next trade
+* **After 5 consecutive losses**: Pause 30 min (existing rule) + run quick drift check
+* **Win-rate tracking per hour**: If 9:45–10:30 AM consistently has 90% win rate but 2–3 PM has 60% → increase allocation in morning, reduce afternoon
+* **Per-ticker performance**: Track win rate per ticker over rolling 50 trades
+  * If a ticker has < 55% win rate → blacklist for 1 week
+  * If a ticker has > 85% win rate → increase allocation by 25%
+* **Day-of-week analysis**: Track which days are most profitable → increase activity on strong days
+
+---
+
+## 29. OVERNIGHT & SWING EDGE CAPTURE (ADDED — PROFIT MAXIMIZER)
+
+Capture profits beyond intraday:
+
+* **Overnight holds (SELECT FEW)**: If a trade has score > 0.85, strong daily trend alignment,
+  AND the ticker historically gaps in favor (positive overnight drift) → hold overnight
+  * Max 2 overnight positions
+  * Wider stop for overnight (2× ATR) to handle gap risk
+  * Reduce size by 50% for overnight holds
+* **Weekly swing trades**: If 1D timeframe signals are very strong (score > 0.90)
+  * Open swing trade in separate "swing" allocation (10% of capital)
+  * Hold 2–5 days with trailing stop at 2× ATR
+  * These capture larger moves missed by intraday-only
+* **Gap scanner**: Pre-market, scan for gap-ups and gap-downs
+  * Gap + volume > 3x avg → trade the gap fill (mean-reversion) or continuation (momentum)
+
+---
+
+## 30. PERFORMANCE-ADAPTIVE CONFIDENCE THRESHOLD (ADDED — PROFIT MAXIMIZER)
+
+Dynamically raise or lower the confidence bar based on recent performance:
+
+* **Winning streak (>70% over last 50 trades)**: Lower threshold to 0.70 → take more trades → more profit
+* **Normal performance (60–70%)**: Standard threshold at 0.75
+* **Losing streak (<60% over last 50 trades)**: Raise threshold to 0.85 → be ultra-selective
+* **Choppy market (many SL hits)**: Raise threshold to 0.82 + reduce position size
+* **Smooth market (high win rate)**: Lower threshold to 0.72 + slightly increase position size
+* This creates a **self-tuning system** that adapts to market conditions automatically
+
+---
+
+# 🌐 FRONTEND DASHBOARD (HTML/CSS/JS)
+
+Build a clean, professional, dark-themed dashboard with:
+
+### 1. 🌍 Macro Map Panel
+
+* World map with economic regions
+* Risk heat zones (green/yellow/red)
+* Upcoming event markers (FOMC, NFP, CPI, etc.)
+* Current macro sentiment indicator
+
+### 2. 📊 Opportunities Panel
+
+* **Top 10 trade opportunities** (scanning 50+ tickers)
+* Score breakdown + overall confidence
+* Multi-timeframe alignment indicator
+* Regime tag (Trending / Ranging / Volatile)
+* Trade queue position + estimated entry time
+
+### 3. 📈 Chart Panel
+
+* Interactive candlestick chart (lightweight-charts or custom canvas)
+* EMA, RSI, MACD overlays (toggleable)
+* Entry/exit markers on chart
+* Support/resistance levels
+
+### 4. ⚡ Execution Panel
+
+* Bid/ask spread (real-time)
+* Slippage estimate
+* Order book depth visualization
+* Order status (pending / filled / failed)
+
+### 5. 📉 Performance Panel
+
+* Win rate (rolling 30 trades + all-time)
+* PnL chart (cumulative)
+* Drawdown chart
+* Sharpe ratio, Sortino ratio
+* Equity curve with moving average
+* **Benchmark comparison**: system vs SPY (alpha chart)
+* **Trade count today**: X / 20 target
+
+### 6. 🧠 Trade Explanation Panel (IMPORTANT)
+
+* Why trade was selected or skipped:
+  * Momentum score
+  * Sentiment score
+  * Macro score
+  * Execution quality score
+  * Multi-timeframe alignment
+  * Model probability + ensemble agreement
+* Confidence meter (visual gauge)
+
+### 7. 🚨 Risk Alerts
+
+* Volatility warnings
+* API / data feed failures
+* Circuit breaker status
+* Model drift alerts
+* Equity curve health indicator
+
+### 8. 📜 Audit Log
+
+* Every decision with timestamp:
+  * TRADE / SKIP
+  * Exact reason for each filter pass/fail
+  * Score breakdown
+* Exportable as CSV
+
+### 9. ⚙️ System Controls (ADDED)
+
+* 📥 **Download Data button** — one-click to fetch latest data from yfinance for all tickers
+  * Shows progress bar + per-ticker status (✅ downloaded / ❌ failed)
+  * Displays total rows fetched, date range, and cache freshness
+* Start / Stop trading toggle
+* Force close all positions button
+* Retrain model trigger
+* Risk parameter adjustments (sliders)
+* Connection status indicators (API, data feed, ML service)
+* Last data download timestamp display
+
+### 10. 📊 Model Health Panel (ADDED)
+
+* Calibration curve (predicted vs actual)
+* Feature importance chart (top 10)
+* Recent prediction accuracy (last 30 trades)
+* Model version and last retrain date
+* Train/test performance comparison
+
+### 11. 💰 Profit Engine Panel (ADDED)
+
+* Daily profit target meter: current PnL vs +0.5% target vs +1.0% stretch goal
+* Compound growth chart (actual vs theoretical continuous reinvestment)
+* Strategy A/B/C performance breakdown (Momentum vs Mean-Reversion vs Scalp)
+* Per-ticker win rate heatmap (best/worst performers)
+* Hourly performance heatmap (which hours make money)
+* Overnight/swing position tracker
+* Profit lock status: NORMAL / PROTECT MODE / LOCKED
+
+### 12. 🎰 Strategy Allocation Panel (ADDED)
+
+* Current allocation: Momentum X% / Mean-Reversion Y% / Scalp Z%
+* Rolling Sharpe per strategy (bar chart)
+* Alpha decay status per feature (green/yellow/red)
+* Adaptive threshold display: current confidence threshold in use
+* Day-of-week / hour-of-day performance matrix
+
+---
+
+# 📦 OUTPUT REQUIRED
+
+Provide:
+
+1. Full folder structure
+2. Node.js backend (Express — state + REST APIs + WebSocket for real-time updates)
+3. Python ML pipeline (FastAPI — data ingestion, feature engineering, model training, prediction API)
+4. Backtesting engine (Python — walk-forward, Monte Carlo)
+5. Frontend dashboard code (HTML/CSS/JS — all panels above)
+6. Integration steps (how to run both services together)
+7. Configuration file (config.json) with all tunable parameters
+8. Sample data generator for testing without live market data
+
+---
+
+# 🚫 IMPORTANT DISCLAIMERS
+
+* Do NOT assume guaranteed profit or any specific win rate
+* 80% win rate is targeted via: scanning 50+ tickers × 4 timeframes = 200+ signals/day, then filtering to the best 20
+* "Without losing a single dollar" is achieved by:
+  * Tiny position sizes (0.25% risk per trade)
+  * Multi-tier profit-taking (lock in 50% at 1R)
+  * Daily profit lock mechanism (stop at +1%)
+  * Compounding profits while capping losses
+  * 3 parallel strategies covering ALL market conditions
+  — but NO system can guarantee zero losses. The goal is to MINIMIZE losses, not eliminate them entirely.
+* With 20 trades/day at 80% win rate and multi-tier exits → expected daily return ≈ +0.5–1.0% (before compounding)
+* With compounding at +0.5%/day × 250 trading days = +125% annually (theoretical max, real will be lower)
+* Focus on robustness, not hype
+* System must be realistic and testable
+* Past backtest performance does not guarantee future results
+* This is a decision-support system, not financial advice
+
+Think like a hedge fund engineer. Build for survival first, profit second.
+
+---
+
+# 🔑 KEY IMPROVEMENTS ADDED TO ORIGINAL PROMPT (33 TOTAL)
+
+## 💰 Profit Maximizers (NEW for 10/10):
+1. **Multi-Strategy Portfolio** — 3 parallel strategies (momentum + mean-reversion + scalp) covering ALL market conditions
+2. **Profit Compounding Engine** — daily reinvestment with 5% cap, milestone profit withdrawal
+3. **Multi-Tier Profit-Taking** — close 50% at 1R, trail remainder to 2R–3R
+4. **Dynamic Risk-Reward** — adjust TP/SL based on confidence level + regime
+5. **Alpha Decay Tracking** — per-feature + per-strategy Sharpe monitoring, auto-disable failing strategies
+6. **Daily Profit Lock** — protect mode at +0.5%, stop at +1%, lock in gains
+7. **Win/Loss Streak Management** — per-ticker win rate tracking, hourly performance analysis
+8. **Overnight & Swing Edge** — selective overnight holds, weekly swing trades, gap scanner
+9. **Performance-Adaptive Threshold** — self-tuning confidence bar based on recent win rate
+10. **Cross-Asset Leading Signals** — bond yields, DXY, VIX term structure as model features
+11. **Volatility Squeeze Entry** — prefer entries when BB narrows (breakout imminent)
+
+## 🛡️ Core Architecture:
+12. **yfinance Auto-Download** — 2 years of data, one-click download, auto-cache, parallel fetch
+13. **20+ Trades/Day** — intraday 5m/15m timeframes, 50+ tickers, 0.25% risk per trade
+14. **Asset Universe Definition** — exact 50+ tickers, sector diversification, liquidity minimums
+15. **Session & Timezone Handling** — US market hours, crypto windows, holiday calendar
+16. **Drawdown Recovery Protocol** — paper trade → reduced size → validate → full size (5 steps)
+17. **Sentiment Data Sources** — Alpha Vantage, VIX, Fear & Greed, Reddit (specific free APIs)
+18. **Portfolio Rebalancing & Trade Queue** — auto-refill slots, re-score open positions, EOD flatten
+19. **Benchmark Comparison** — system vs SPY alpha/beta/IR, weekly report
+20. **Multi-Timeframe Analysis** — 5m → 15m → 1H → 1D confirmation chain
+21. **Ensemble Confidence Calibration** — Platt scaling, calibration curves, monthly recalibration
+22. **Portfolio-Level Hedging** — net exposure limits + sector cap + correlation grouping
+23. **Equity Curve Trading** — reduce size or halt when equity curve degrades
+24. **Anti-Overfit Safeguards** — Shapley values, noise injection, multi-seed convergence
+25. **Automatic Retraining Pipeline** — every 2 weeks with validation gate
+26. **Emergency Protocols** — API failure, data feed failure, 3σ move halt
+27. **Circuit Breakers** — daily/weekly loss limits, graduated response, consecutive loss cool-down
+28. **Cost-Aware Filter** — 2× cost threshold, reject unprofitable setups
+29. **Model Drift Detection** — 3-level response (alert → reduce → disable)
+30. **Time-of-Day Filter** — avoid noisy open/close periods
+31. **News Event Calendar Filter** — skip trading during major economic releases
+32. **Dashboard: Profit Engine Panel** — daily target meter, compound chart, strategy breakdown
+33. **Dashboard: Strategy Allocation Panel** — per-strategy Sharpe, alpha decay, adaptive threshold
+
